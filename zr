@@ -1,212 +1,886 @@
+local RS = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
 
---loadstring(game:HttpGet("https://raw.githubusercontent.com/dtoy03144-lang/nicehubpremiumforeveryone/refs/heads/main/zr"))()
+local registry = require(RS.Data.PetRegistry)
+local PetList = registry.PetList or registry
+local Passives = require(RS.Data.PetRegistry.PassiveRegistry)
 
-local ReplicationReciever = require(game.ReplicatedStorage.Modules.ReplicationReciever)
-local v1 = ReplicationReciever.new("Booths")   
+local P = {
+	BG = Color3.fromRGB(14, 18, 30),
+	PANEL = Color3.fromRGB(23, 29, 46),
+	CARD = Color3.fromRGB(32, 40, 62),
+	CARD2 = Color3.fromRGB(44, 54, 82),
+	TEXT = Color3.fromRGB(236, 241, 255),
+	MUTED = Color3.fromRGB(151, 163, 197),
+	ACCENT = Color3.fromRGB(86, 224, 204),
+	ACCENT2 = Color3.fromRGB(151, 112, 255),
+	GOLD = Color3.fromRGB(255, 205, 92),
+	WHITE = Color3.fromRGB(255, 255, 255),
+	RED = Color3.fromRGB(255, 105, 125),
+}
 
+local RARITY = {
+	Common = Color3.fromRGB(176, 184, 198),
+	Uncommon = Color3.fromRGB(95, 211, 111),
+	Rare = Color3.fromRGB(74, 158, 255),
+	Legendary = Color3.fromRGB(255, 177, 59),
+	Mythical = Color3.fromRGB(196, 107, 255),
+	Divine = Color3.fromRGB(255, 92, 122),
+	Prismatic = Color3.fromRGB(78, 225, 193),
+}
 
-local data = v1:GetData()         
-if not data then return end
+local BOOSTS = {
+	Oxpecker = 0.01, Giraffe = 0.03, Silver = 0.05, Forger = 0.07,
+	Spectral = 0.08, Golden = 0.10, Rainbow = 0.20, ["Giant Golem"] = 0.20,
+	Haunted = 0.22, Nightmare = 0.22, Blossoming = 0.23, Exalted = 0.25,
+	Inferno = 0.25, ["Royal Jelly"] = 0.25, Alienated = 0.30, Everchanted = 0.30,
+	UFO = 0.30, Venom = 0.30, Ember = 0.32, Everhaunted = 0.33, Transcendent = 0.35,
+}
 
-local function GetBoothListings(boothId)
-	local boothData = data.Booths[boothId]
-	if not boothData or not boothData.Owner then
-		return nil 
+local TOYS = { None = 0, ["Small Toy"] = 0.10, ["Medium Toy"] = 0.20, ["Large Toy"] = 0.30 }
+
+local function new(class, parent, props)
+	local o = Instance.new(class)
+	if props then
+		for k, v in pairs(props) do
+			o[k] = v
+		end
+	end
+	o.Parent = parent
+	return o
+end
+
+local function corner(o, r)
+	return new("UICorner", o, { CornerRadius = UDim.new(0, r or 8) })
+end
+
+local function stroke(o, col, t)
+	return new("UIStroke", o, { Color = col or Color3.fromRGB(72, 88, 126), Thickness = t or 1 })
+end
+
+local function grad(o, c1, c2)
+	return new("UIGradient", o, {
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, c1),
+			ColorSequenceKeypoint.new(1, c2),
+		}),
+	})
+end
+
+local function hover(o, normal, over)
+	o.MouseEnter:Connect(function()
+		TweenService:Create(o, TweenInfo.new(0.12), { BackgroundColor3 = over }):Play()
+	end)
+	o.MouseLeave:Connect(function()
+		TweenService:Create(o, TweenInfo.new(0.12), { BackgroundColor3 = normal }):Play()
+	end)
+end
+
+local function clamp(v, lo, hi)
+	if lo and v < lo then return lo end
+	if hi and v > hi then return hi end
+	return v
+end
+
+local function round(v, d)
+	local m = 10 ^ (d or 0)
+	return math.floor(v * m + 0.5) / m
+end
+
+local function trim(s)
+	if s:find("%.") then
+		s = s:gsub("0+$", ""):gsub("%.$", "")
+	end
+	return s
+end
+
+local function fmt(v, formatter)
+	if formatter == "ColonTime" then
+		local t = math.max(0, math.floor(v + 0.5))
+		return ("%d:%02d"):format(math.floor(t / 60), t % 60)
+	elseif formatter == "Percentage" then
+		return trim(tostring(round(v * 100, 2)))
+	elseif formatter == "NoPrecision" then
+		if math.abs(v) >= 1 then return tostring(math.floor(v + 0.5)) end
+		return trim(("%.4f"):format(v))
+	elseif formatter == "Weight" then
+		return trim(("%.2f"):format(v))
+	end
+	return trim(("%.4f"):format(v))
+end
+
+local function effectiveWeight(kg)
+	if kg <= 100 then return kg end
+	if kg <= 120 then return 100 + (kg - 100) * 0.25 end
+	return 105 + (kg - 120) * 0.10
+end
+
+local function weightAtAge(w1, a1, a2)
+	return w1 / (a1 + 10) * (a2 + 10)
+end
+
+local function valueOf(def, weight, boost, isCooldown)
+	if type(def) ~= "table" then return nil end
+	local base = def.Base or 0
+	local scale = def.Scale or 0
+	local v = base + scale * weight
+	if scale ~= 0 and boost ~= 0 then
+		if isCooldown then
+			v = v - base * boost
+		else
+			v = v + base * boost
+		end
+	end
+	return clamp(v, def.Min, def.Max)
+end
+
+local function compile(passive, weight, boost)
+	local raw, text, formats = {}, {}, {}
+	for name, def in pairs(passive.States or {}) do
+		local isCooldown = (type(name) == "string" and name:find("Cooldown", 1, true) ~= nil)
+		local v = valueOf(def, weight, boost, isCooldown)
+		if v then
+			raw[name] = v
+			formats[name] = def.Formatter
+			text[name] = fmt(v, def.Formatter)
+		end
+	end
+	local desc = (passive.Description or ""):gsub("<([%w]+)>", function(key)
+		return text[key] or ("<" .. key .. ">")
+	end)
+	return desc, raw, formats
+end
+
+local function listOf(t)
+	local out = {}
+	if type(t) ~= "table" then return out end
+	if #t > 0 then
+		for _, v in ipairs(t) do out[#out + 1] = v end
+	else
+		for k, v in pairs(t) do
+			out[#out + 1] = (type(v) == "string") and v or tostring(k)
+		end
+	end
+	return out
+end
+
+local petNames = {}
+for name in pairs(PetList) do petNames[#petNames + 1] = name end
+table.sort(petNames)
+
+local mutNames = { "None" }
+local seenMut = {}
+for name in pairs(Passives) do
+	local short = name:match("^(.+) Pet Mutation$")
+	if short and short ~= "" and not seenMut[short] then
+		seenMut[short] = true
+		mutNames[#mutNames + 1] = short
+	end
+end
+table.sort(mutNames, function(a, b)
+	if a == "None" then return true end
+	if b == "None" then return false end
+	return a < b
+end)
+
+local toyNames = { "None", "Small Toy", "Medium Toy", "Large Toy" }
+
+local player = Players.LocalPlayer
+if not player then
+	warn("PetAbilityUI must run as a LocalScript")
+	return
+end
+
+local gui = new("ScreenGui", player:WaitForChild("PlayerGui"), {
+	Name = "PetAbilityUI",
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+
+local window = new("Frame", gui, {
+	Name = "Window",
+	Size = UDim2.new(0, 1088, 0, 688),
+	Position = UDim2.new(0.5, 0, 0.56, 0),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	BackgroundTransparency = 1,
+})
+
+local shadow = new("Frame", window, {
+	Size = UDim2.new(1, 0, 1, 0),
+	Position = UDim2.new(0, 4, 0, 8),
+	BackgroundColor3 = Color3.fromRGB(0, 0, 0),
+	BackgroundTransparency = 0.68,
+})
+corner(shadow, 22)
+
+local main = new("Frame", window, {
+	Name = "Main",
+	Size = UDim2.new(0, 1080, 0, 680),
+	Position = UDim2.new(0.5, 0, 0.5, 0),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	BackgroundColor3 = P.WHITE,
+})
+corner(main, 18)
+stroke(main, Color3.fromRGB(86, 105, 150), 1)
+grad(main, Color3.fromRGB(18, 24, 39), Color3.fromRGB(33, 22, 52))
+
+local topAccent = new("Frame", main, {
+	Size = UDim2.new(1, 0, 0, 3),
+	BackgroundColor3 = P.WHITE,
+})
+grad(topAccent, P.ACCENT, P.ACCENT2)
+
+local title = new("TextLabel", main, {
+	Size = UDim2.new(0, 500, 0, 30),
+	Position = UDim2.new(0, 22, 0, 16),
+	BackgroundTransparency = 1,
+	Text = "PET ABILITY CALCULATOR",
+	TextColor3 = P.TEXT,
+	Font = Enum.Font.GothamBold,
+	TextSize = 22,
+	TextXAlignment = Enum.TextXAlignment.Left,
+})
+
+new("TextLabel", main, {
+	Size = UDim2.new(0, 600, 0, 20),
+	Position = UDim2.new(0, 23, 0, 48),
+	BackgroundTransparency = 1,
+	Text = "weight = W1 / (A1 + 10) * (A2 + 10)   |   value = Base + Scale * effective kg",
+	TextColor3 = P.MUTED,
+	Font = Enum.Font.Gotham,
+	TextSize = 11,
+	TextXAlignment = Enum.TextXAlignment.Left,
+})
+
+local badge = new("TextLabel", main, {
+	Size = UDim2.new(0, 120, 0, 26),
+	Position = UDim2.new(1, -272, 0, 20),
+	BackgroundColor3 = P.CARD2,
+	Text = "GROW A GARDEN",
+	TextColor3 = P.ACCENT,
+	Font = Enum.Font.GothamBold,
+	TextSize = 10,
+})
+corner(badge, 13)
+stroke(badge, P.ACCENT, 1)
+
+local minBtn = new("TextButton", main, {
+	Size = UDim2.new(0, 30, 0, 30),
+	Position = UDim2.new(1, -98, 0, 18),
+	BackgroundColor3 = P.CARD2,
+	Text = "-",
+	TextColor3 = P.MUTED,
+	Font = Enum.Font.GothamBold,
+	TextSize = 18,
+	AutoButtonColor = false,
+	ZIndex = 7,
+})
+corner(minBtn, 8)
+hover(minBtn, P.CARD2, P.CARD)
+
+local closeBtn = new("TextButton", main, {
+	Size = UDim2.new(0, 30, 0, 30),
+	Position = UDim2.new(1, -58, 0, 18),
+	BackgroundColor3 = P.CARD2,
+	Text = "x",
+	TextColor3 = P.RED,
+	Font = Enum.Font.GothamBold,
+	TextSize = 15,
+	AutoButtonColor = false,
+	ZIndex = 7,
+})
+corner(closeBtn, 8)
+hover(closeBtn, P.CARD2, Color3.fromRGB(90, 44, 58))
+
+local launcher = new("TextButton", gui, {
+	Name = "Launcher",
+	Size = UDim2.new(0, 54, 0, 54),
+	Position = UDim2.new(1, -72, 1, -72),
+	BackgroundColor3 = P.ACCENT,
+	Text = "PAB",
+	TextColor3 = Color3.fromRGB(12, 22, 30),
+	Font = Enum.Font.GothamBold,
+	TextSize = 13,
+	AutoButtonColor = false,
+	Visible = false,
+	ZIndex = 10,
+})
+corner(launcher, 27)
+stroke(launcher, P.WHITE, 2)
+
+local function minimize()
+	window.Visible = false
+	launcher.Visible = true
+end
+minBtn.MouseButton1Click:Connect(minimize)
+closeBtn.MouseButton1Click:Connect(minimize)
+launcher.MouseButton1Click:Connect(function()
+	window.Visible = true
+	launcher.Visible = false
+end)
+
+local dragBar = new("Frame", main, {
+	Name = "DragBar",
+	Size = UDim2.new(1, -170, 0, 70),
+	Position = UDim2.new(0, 0, 0, 0),
+	BackgroundTransparency = 1,
+	ZIndex = 6,
+})
+
+local dragging = false
+local dragStart, startPos
+dragBar.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = UserInputService:GetMouseLocation()
+		startPos = window.Position
+	end
+end)
+UserInputService.InputChanged:Connect(function(input)
+	if not dragging then return end
+	if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
+	local camera = workspace.CurrentCamera
+	if not camera then return end
+	local delta = UserInputService:GetMouseLocation() - dragStart
+	local maxX = math.max(0, camera.ViewportSize.X / 2 - 544)
+	local maxY = math.max(0, camera.ViewportSize.Y / 2 - 344)
+	window.Position = UDim2.new(
+		0.5, math.clamp(startPos.X.Offset + delta.X, -maxX, maxX),
+		0.5, math.clamp(startPos.Y.Offset + delta.Y, -maxY, maxY)
+	)
+end)
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end)
+
+local left = new("Frame", main, {
+	Size = UDim2.new(0, 300, 1, -100),
+	Position = UDim2.new(0, 16, 0, 84),
+	BackgroundColor3 = P.PANEL,
+})
+corner(left, 14)
+stroke(left, Color3.fromRGB(65, 80, 118), 1)
+
+local search = new("TextBox", left, {
+	Size = UDim2.new(1, -24, 0, 38),
+	Position = UDim2.new(0, 12, 0, 12),
+	BackgroundColor3 = P.CARD,
+	Text = "",
+	PlaceholderText = "Search pets or passives...",
+	PlaceholderColor3 = P.MUTED,
+	TextColor3 = P.TEXT,
+	Font = Enum.Font.Gotham,
+	TextSize = 13,
+	ClearTextOnFocus = false,
+	TextXAlignment = Enum.TextXAlignment.Left,
+})
+corner(search, 9)
+stroke(search, Color3.fromRGB(72, 88, 126), 1)
+new("UIPadding", search, { PaddingLeft = UDim.new(0, 12) })
+
+local petScroll = new("ScrollingFrame", left, {
+	Size = UDim2.new(1, -24, 1, -62),
+	Position = UDim2.new(0, 12, 0, 58),
+	BackgroundTransparency = 1,
+	ScrollBarThickness = 5,
+	ScrollBarImageColor3 = P.ACCENT,
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	CanvasSize = UDim2.new(0, 0, 0, 0),
+})
+local petLayout = new("UIListLayout", petScroll, {
+	Padding = UDim.new(0, 5),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+})
+new("UIPadding", petScroll, { PaddingRight = UDim.new(0, 4) })
+
+local right = new("Frame", main, {
+	Size = UDim2.new(1, -332, 1, -100),
+	Position = UDim2.new(0, 332, 0, 84),
+	BackgroundColor3 = P.PANEL,
+})
+corner(right, 14)
+stroke(right, Color3.fromRGB(65, 80, 118), 1)
+
+local controls = new("Frame", right, {
+	Size = UDim2.new(1, -24, 0, 170),
+	Position = UDim2.new(0, 12, 0, 12),
+	BackgroundColor3 = P.CARD,
+})
+corner(controls, 12)
+stroke(controls, Color3.fromRGB(70, 86, 125), 1)
+
+local function field(parent, label, pos, width, default)
+	new("TextLabel", parent, {
+		Size = UDim2.new(0, width, 0, 18),
+		Position = pos,
+		BackgroundTransparency = 1,
+		Text = label,
+		TextColor3 = P.MUTED,
+		Font = Enum.Font.GothamBold,
+		TextSize = 10,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	})
+	local box = new("TextBox", parent, {
+		Size = UDim2.new(0, width, 0, 34),
+		Position = UDim2.new(0, pos.X.Offset, 0, pos.Y.Offset + 20),
+		BackgroundColor3 = P.CARD2,
+		Text = default,
+		TextColor3 = P.TEXT,
+		Font = Enum.Font.Gotham,
+		TextSize = 14,
+		ClearTextOnFocus = false,
+	})
+	corner(box, 8)
+	stroke(box, Color3.fromRGB(78, 96, 140), 1)
+	new("UIPadding", box, { PaddingLeft = UDim.new(0, 10) })
+	return box
+end
+
+local colW = math.floor((724 - 36) / 3)
+local weightBox = field(controls, "WEIGHT NOW (KG)", UDim2.new(0, 14, 0, 12), colW, "1.8")
+local ageBox = field(controls, "AGE NOW", UDim2.new(0, 14 + colW + 4, 0, 12), colW, "1")
+local targetBox = field(controls, "SHOW AT AGE", UDim2.new(0, 14 + (colW + 4) * 2, 0, 12), colW, "100")
+
+local function dropdown(parent, pos, width, options, value, onChange)
+	local btn = new("TextButton", parent, {
+		Size = UDim2.new(0, width, 0, 36),
+		Position = pos,
+		BackgroundColor3 = P.CARD2,
+		Text = value,
+		TextColor3 = P.TEXT,
+		Font = Enum.Font.Gotham,
+		TextSize = 12,
+		AutoButtonColor = false,
+	})
+	corner(btn, 9)
+	stroke(btn, Color3.fromRGB(78, 96, 140), 1)
+
+	local popup = new("Frame", gui, {
+		Size = UDim2.new(0, width, 0, 214),
+		BackgroundColor3 = P.PANEL,
+		Visible = false,
+		ZIndex = 30,
+	})
+	corner(popup, 10)
+	stroke(popup, P.ACCENT, 1)
+
+	local scroll = new("ScrollingFrame", popup, {
+		Size = UDim2.new(1, 0, 1, 0),
+		BackgroundTransparency = 1,
+		ScrollBarThickness = 5,
+		ScrollBarImageColor3 = P.ACCENT,
+		CanvasSize = UDim2.new(0, 0, 0, #options * 36 + 8),
+	})
+	new("UIListLayout", scroll, { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder })
+	new("UIPadding", scroll, {
+		PaddingLeft = UDim.new(0, 6),
+		PaddingRight = UDim.new(0, 6),
+		PaddingTop = UDim.new(0, 6),
+	})
+
+	for i, opt in ipairs(options) do
+		local b = new("TextButton", scroll, {
+			Size = UDim2.new(1, 0, 0, 32),
+			BackgroundColor3 = P.CARD,
+			Text = opt,
+			TextColor3 = P.TEXT,
+			Font = Enum.Font.Gotham,
+			TextSize = 12,
+			AutoButtonColor = false,
+			LayoutOrder = i,
+			ZIndex = 31,
+		})
+		corner(b, 6)
+		hover(b, P.CARD, P.CARD2)
+		b.MouseButton1Click:Connect(function()
+			btn.Text = opt
+			popup.Visible = false
+			onChange(opt)
+		end)
 	end
 
-	local ownerId = boothData.Owner
-	local playerData = data.Players[ownerId]
+	btn.MouseButton1Click:Connect(function()
+		popup.Visible = not popup.Visible
+		if popup.Visible then
+			popup.Position = UDim2.new(
+				0, btn.AbsolutePosition.X - gui.AbsolutePosition.X,
+				0, btn.AbsolutePosition.Y - gui.AbsolutePosition.Y + 40
+			)
+		end
+	end)
+	return btn
+end
 
-	if playerData and playerData.Listings then
-		return playerData.Listings, playerData.Items
+local current = {
+	name = PetList.Seal and "Seal" or petNames[1],
+	w = 1.8,
+	age = 1,
+	target = 100,
+	mutation = "None",
+	toy = "None",
+}
+
+local mutableBtn
+local toyBtn
+
+mutableBtn = dropdown(controls, UDim2.new(0, 14, 0, 84), 350, mutNames, "None", function(opt)
+	current.mutation = opt
+	refresh()
+end)
+
+toyBtn = dropdown(controls, UDim2.new(0, 376, 0, 84), 200, toyNames, "None", function(opt)
+	current.toy = opt
+	refresh()
+end)
+
+local calcBtn = new("TextButton", controls, {
+	Size = UDim2.new(0, 136, 0, 36),
+	Position = UDim2.new(0, 584, 0, 84),
+	BackgroundColor3 = P.ACCENT,
+	Text = "CALCULATE",
+	TextColor3 = Color3.fromRGB(12, 22, 30),
+	Font = Enum.Font.GothamBold,
+	TextSize = 12,
+	AutoButtonColor = false,
+})
+corner(calcBtn, 9)
+hover(calcBtn, P.ACCENT, Color3.fromRGB(130, 245, 228))
+
+local summary = new("Frame", right, {
+	Size = UDim2.new(1, -24, 0, 92),
+	Position = UDim2.new(0, 12, 0, 192),
+	BackgroundColor3 = P.CARD,
+})
+corner(summary, 12)
+stroke(summary, Color3.fromRGB(70, 86, 125), 1)
+
+local petIcon = new("ImageLabel", summary, {
+	Size = UDim2.new(0, 68, 0, 68),
+	Position = UDim2.new(0, 12, 0, 12),
+	BackgroundColor3 = P.CARD2,
+	Image = "rbxassetid://0",
+	ScaleType = Enum.ScaleType.Fit,
+})
+corner(petIcon, 10)
+
+local petNameLabel = new("TextLabel", summary, {
+	Size = UDim2.new(0, 300, 0, 26),
+	Position = UDim2.new(0, 92, 0, 14),
+	BackgroundTransparency = 1,
+	Text = "",
+	TextColor3 = P.TEXT,
+	Font = Enum.Font.GothamBold,
+	TextSize = 18,
+	TextXAlignment = Enum.TextXAlignment.Left,
+})
+
+local rarityLabel = new("TextLabel", summary, {
+	Size = UDim2.new(0, 120, 0, 20),
+	Position = UDim2.new(0, 92, 0, 42),
+	BackgroundColor3 = P.CARD2,
+	Text = "",
+	TextColor3 = P.WHITE,
+	Font = Enum.Font.GothamBold,
+	TextSize = 10,
+})
+corner(rarityLabel, 10)
+
+local statLabel = new("TextLabel", summary, {
+	Size = UDim2.new(1, -92, 0, 22),
+	Position = UDim2.new(0, 92, 0, 66),
+	BackgroundTransparency = 1,
+	Text = "",
+	TextColor3 = P.MUTED,
+	Font = Enum.Font.Gotham,
+	TextSize = 12,
+	TextXAlignment = Enum.TextXAlignment.Left,
+})
+
+local results = new("ScrollingFrame", right, {
+	Size = UDim2.new(1, -24, 1, -308),
+	Position = UDim2.new(0, 12, 0, 296),
+	BackgroundTransparency = 1,
+	ScrollBarThickness = 6,
+	ScrollBarImageColor3 = P.ACCENT,
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	CanvasSize = UDim2.new(0, 0, 0, 0),
+})
+
+local holder = new("Frame", results, {
+	Size = UDim2.new(1, -8, 0, 0),
+	BackgroundTransparency = 1,
+	AutomaticSize = Enum.AutomaticSize.Y,
+})
+local resultLayout = new("UIListLayout", holder, {
+	Padding = UDim.new(0, 8),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+})
+
+local function linesNeeded(text, width, size)
+	local plain = text:gsub("<[^>]+>", "")
+	local perLine = math.max(20, math.floor(width / (size * 0.58)))
+	local lines = 0
+	for _, line in ipairs(string.split(plain, "\n")) do
+		lines += math.max(1, math.ceil(#line / perLine))
 	end
-	return nil
+	return math.max(1, lines)
 end
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local PetRegistry = require(ReplicatedStorage.Data.PetRegistry)
-function Kg(r)
-	local g=string.split(r,"[")[2]
-	return string.sub(g,1,string.len(g)-1)
-end
-local function GetPetName(petId)
-	if not petId then return "Unknown" end
-	local petData = PetRegistry.PetList[petId]
-	if petData then
-		return petData.Name or petData.DisplayName or petId
+
+local function addCard(name, passive, weight, boost, order, isMutation)
+	local desc, values, formats = compile(passive, weight, boost)
+
+	local cardWidth = 716
+	local innerWidth = cardWidth - 28
+	local descHeight = linesNeeded(desc, innerWidth, 12) * 17 + 2
+
+	local keys = {}
+	for k in pairs(values) do keys[#keys + 1] = k end
+	table.sort(keys)
+
+	local chipTexts, chipWidths = {}, {}
+	for _, k in ipairs(keys) do
+		local txt = ("%s: %s"):format(k, fmt(values[k], formats[k]))
+		chipTexts[#chipTexts + 1] = txt
+		chipWidths[#chipWidths + 1] = math.max(66, #txt * 6.5 + 18)
 	end
-	return petId
-end
-local detection={}
-for _, DataName in pairs(workspace.TradeWorld.Booths:GetChildren()) do
-	local Data=GetBoothListings(DataName.Name)
-	if Data then
-		local ItemNameFinder = require(game.ReplicatedStorage.Modules.ItemNameFinder)
-		for _, m in pairs(game.Players:GetPlayers()) do 
-			if m~=game.Players.LocalPlayer then
-				for _,m in pairs(m.Backpack:GetChildren()) do
-					if m:GetAttribute("PET_UUID") then
-						for k,l in pairs(Data) do
-							if m:GetAttribute("PET_UUID")==l["ItemId"] then
-								table.insert(detection,{PetNameClean=m:GetAttribute("f"),Price=l["Price"],Id=l["ItemId"],PetName=m.Name,Kg2=Kg(m.Name)})	
-							end
-						end
-					end
-				end
-			end
+
+	local rows, rowIndex = {}, 1
+	local used = 0
+	rows[1] = {}
+	for i, w in ipairs(chipWidths) do
+		if used > 0 and used + w + 6 > innerWidth then
+			rowIndex += 1
+			rows[rowIndex] = {}
+			used = 0
+		end
+		rows[rowIndex][#rows[rowIndex] + 1] = i
+		used += w + 6
+	end
+
+	local chipsHeight = #rows * 24 + (#rows - 1) * 6
+	local cardHeight = 12 + 20 + 6 + descHeight + 8 + chipsHeight + 12
+
+	local card = new("Frame", holder, {
+		Size = UDim2.new(1, 0, 0, cardHeight),
+		BackgroundTransparency = 0,
+		BackgroundColor3 = P.CARD,
+		LayoutOrder = order,
+	})
+	corner(card, 10)
+	stroke(card, isMutation and P.GOLD or Color3.fromRGB(68, 84, 122), 1)
+	new("UIListLayout", card, {
+		Padding = UDim.new(0, 6),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	})
+	new("UIPadding", card, {
+		PaddingLeft = UDim.new(0, 14),
+		PaddingRight = UDim.new(0, 14),
+		PaddingTop = UDim.new(0, 12),
+		PaddingBottom = UDim.new(0, 12),
+	})
+
+	new("TextLabel", card, {
+		Size = UDim2.new(1, 0, 0, 20),
+		BackgroundTransparency = 1,
+		Text = name .. (isMutation and "   [MUTATION]" or ""),
+		TextColor3 = isMutation and P.GOLD or P.ACCENT,
+		Font = Enum.Font.GothamBold,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = 1,
+	})
+
+	new("TextLabel", card, {
+		Size = UDim2.new(1, 0, 0, descHeight),
+		BackgroundTransparency = 1,
+		Text = desc,
+		TextColor3 = P.TEXT,
+		Font = Enum.Font.Gotham,
+		TextSize = 12,
+		TextWrapped = true,
+		RichText = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = 2,
+	})
+
+	for r, indexes in ipairs(rows) do
+		local row = new("Frame", card, {
+			Size = UDim2.new(1, 0, 0, 24),
+			BackgroundTransparency = 1,
+			LayoutOrder = 2 + r,
+		})
+		new("UIListLayout", row, {
+			FillDirection = Enum.FillDirection.Horizontal,
+			Padding = UDim.new(0, 6),
+			SortOrder = Enum.SortOrder.LayoutOrder,
+		})
+		for i, idx in ipairs(indexes) do
+			local chip = new("Frame", row, {
+				Size = UDim2.new(0, chipWidths[idx], 0, 24),
+				BackgroundColor3 = P.CARD2,
+				LayoutOrder = i,
+			})
+			corner(chip, 7)
+			new("TextLabel", chip, {
+				Size = UDim2.new(1, 0, 1, 0),
+				BackgroundTransparency = 1,
+				Text = chipTexts[idx],
+				TextColor3 = P.MUTED,
+				Font = Enum.Font.Gotham,
+				TextSize = 11,
+			})
 		end
 	end
 end
 
-local firebaseUrl = "https://entry-3c7c2-default-rtdb.europe-west1.firebasedatabase.app/"  
+function refresh()
+	weightBox.Text = weightBox.Text:gsub(",", ".")
+	current.w = math.max(0.01, tonumber(weightBox.Text) or 1)
+	current.age = clamp(math.floor(tonumber(ageBox.Text) or 1), 1, 500)
+	current.target = clamp(math.floor(tonumber(targetBox.Text) or 100), 1, 500)
 
-local payload = game:GetService("HttpService"):JSONEncode({
-	data = detection,
-	timestamp = os.time()
-})
-local FIREBASE_URL = "https://entry-3c7c2-default-rtdb.europe-west1.firebasedatabase.app/" 
-local FIREBASE_SECRET = "Jx6Irl24zUwQ2pWzsBuMHNxb9QW0biUQpxSEjUWm"                   
+	local pet = PetList[current.name]
+	if not pet then return end
 
-local function SendJobIdToFirebase(jobId)
-	if not jobId or typeof(jobId) ~= "string" then
-		warn("[Firebase] Invalid Job ID")
-		return false
+	local w2 = weightAtAge(current.w, current.age, current.target)
+	local eff = effectiveWeight(w2)
+	local boost = (BOOSTS[current.mutation] or 0) + (TOYS[current.toy] or 0)
+
+	petIcon.Image = pet.Icon or "rbxassetid://0"
+	petNameLabel.Text = current.name
+	rarityLabel.Text = "  " .. tostring(pet.Rarity or "Unknown") .. "  "
+	rarityLabel.TextColor3 = RARITY[pet.Rarity] or P.MUTED
+	statLabel.Text = ("Age %d: %s kg  ->  Age %d: %s kg  |  Effective: %s kg  |  Boost: +%d%%")
+		:format(current.age, trim(("%.2f"):format(current.w)), current.target,
+			trim(("%.2f"):format(w2)), trim(("%.2f"):format(eff)), math.floor(boost * 100 + 0.5))
+
+	for _, child in ipairs(holder:GetChildren()) do
+		if child:IsA("Frame") then child:Destroy() end
 	end
-	local d={
-		M=detection,
-		time=tick()
-	}
-	local data =d
 
-	local success, response = pcall(function()
-		return http_request({
-			Url = FIREBASE_URL .. "tradebooth_servers/" .. jobId .. ".json" .. (FIREBASE_SECRET ~= "" and "?auth=" .. FIREBASE_SECRET or ""),
-			Method = "PUT",
-			Headers = {
-				["Content-Type"] = "application/json"
-			},
-			Body = game.HttpService:JSONEncode(data)
-		})
+	local order = 0
+	for _, name in ipairs(listOf(pet.Passives)) do
+		local passive = Passives[name]
+		if passive then
+			order += 1
+			addCard(name, passive, eff, boost, order, false)
+		end
+	end
+
+	if current.mutation ~= "None" then
+		local mp = Passives[current.mutation .. " Pet Mutation"]
+		if mp then
+			order += 1
+			addCard(current.mutation .. " Pet Mutation", mp, eff, 0, order, true)
+		end
+	end
+
+	results.CanvasPosition = Vector2.new(0, 0)
+end
+
+local function applyFilter()
+	local q = search.Text:lower():gsub("^%s+", ""):gsub("%s+$", "")
+	for name, btn in pairs(petButtons or {}) do
+		local pet = PetList[name]
+		local hay = name:lower()
+		for _, pn in ipairs(listOf(pet.Passives)) do
+			hay = hay .. " " .. pn:lower()
+		end
+		btn.Visible = (q == "" or hay:find(q, 1, true) ~= nil)
+	end
+end
+
+local selectedBtn
+petButtons = {}
+petStrokes = {}
+for i, name in ipairs(petNames) do
+	local pet = PetList[name]
+	local btn = new("TextButton", petScroll, {
+		Name = name,
+		Size = UDim2.new(1, 0, 0, 52),
+		BackgroundColor3 = P.CARD,
+		AutoButtonColor = false,
+		LayoutOrder = i,
+	})
+	corner(btn, 9)
+	petStrokes[name] = stroke(btn, Color3.fromRGB(60, 74, 108), 1)
+
+	local icon = new("ImageLabel", btn, {
+		Size = UDim2.new(0, 42, 0, 42),
+		Position = UDim2.new(0, 5, 0, 5),
+		BackgroundColor3 = P.CARD2,
+		Image = pet.Icon or "rbxassetid://0",
+		ScaleType = Enum.ScaleType.Fit,
+	})
+	corner(icon, 8)
+
+	new("TextLabel", btn, {
+		Size = UDim2.new(1, -56, 0, 22),
+		Position = UDim2.new(0, 54, 0, 6),
+		BackgroundTransparency = 1,
+		Text = name,
+		TextColor3 = P.TEXT,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	})
+
+	local rar = RARITY[pet.Rarity] or P.MUTED
+	new("TextLabel", btn, {
+		Size = UDim2.new(1, -56, 0, 16),
+		Position = UDim2.new(0, 54, 0, 29),
+		BackgroundTransparency = 1,
+		Text = tostring(pet.Rarity or "") .. "  |  " .. #listOf(pet.Passives) .. " passive",
+		TextColor3 = rar,
+		Font = Enum.Font.Gotham,
+		TextSize = 10,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	})
+
+	btn.MouseButton1Click:Connect(function()
+		if selectedBtn and selectedBtn.Parent then
+			selectedBtn.BackgroundColor3 = P.CARD
+			if petStrokes[selectedBtn.Name] then
+				petStrokes[selectedBtn.Name].Color = Color3.fromRGB(60, 74, 108)
+				petStrokes[selectedBtn.Name].Thickness = 1
+			end
+		end
+		selectedBtn = btn
+		btn.BackgroundColor3 = P.CARD2
+		petStrokes[name].Color = P.ACCENT
+		petStrokes[name].Thickness = 2
+		current.name = name
+		applyFilter()
+		refresh()
 	end)
 
-	if success then
-		print("✅ Job ID Overwritten successfully:", jobId)
-		return true
-	else
-		warn("❌ Failed to overwrite Job ID:", jobId, "| Error:", response)
-		return false
-	end
+	hover(btn, P.CARD, P.CARD2)
+	petButtons[name] = btn
 end
-SendJobIdToFirebase(game.JobId)
 
-wait(5)
+search:GetPropertyChangedSignal("Text"):Connect(applyFilter)
 
-local jobs= {
-	"troll",
- "9df01d07-9fca-44c8-af7d-6a25630d5d4e",
-        "e4a18f10-545b-466d-9a9e-fee2897ea1a7",
-        "f730a9ac-913d-4c7a-9a16-cfd36aa55c3f",
-        "77cec065-9fac-4a5a-8b81-cea14ee5a891",
-        "76e61e93-3a32-4f13-a70c-b26eeceb4f5a",
-        "0e975d51-c65b-413c-8897-62a6f3ac65dd",
-        "46e02604-1e90-4288-b57b-147f5411af66",
-        "9be06ff0-d808-4898-a491-7be15e2d7c83",
-        "b1e0dbd5-8677-4c84-891f-5f610f707180",
-        "ffa71ae8-c026-4d15-9ef5-a0e4ae23fe28",
-        "8f40bb49-eb46-42fa-a9e2-5239ed7a33a2",
-        "4dc0a744-99f1-4196-a857-b378b6b72e0f",
-        "ccbad8de-19e4-410c-b51a-b9bb87a11519",
-        "d42d1084-977d-4955-9edf-cf5566812072",
-        "12f229ce-34ab-4542-b57a-94d76ff44694",
-        "27d3ac40-d6fd-46de-86c0-920c409e4e01",
-        "5863bfa9-c621-4cc4-a64f-84ca50740329",
-        "fa012ec2-a721-42e0-8dfd-4fc4ad63e9b8",
-        "0af0d261-4369-4108-b835-a7f3ad9eca53",
-        "5cf56dfe-fc69-46f1-9ef3-7167d444c794",
-        "19990555-4ce6-4f4a-be8b-aaae6133b5b8",
-        "e47d811b-a644-48e9-9600-8c4c58a7bc0d",
-        "0b4462e8-e5f8-4b68-8098-85dea094ffa8",
-        "44ca656c-2a1d-4946-8302-2cf73924ec08",
-        "d1af287f-abea-4be2-9dfb-11a0c7dbce51",
-        "e1249fa0-1048-4ac8-b698-75024da1239e",
-        "66cb5416-397c-4c03-a304-88e808556aae",
-        "8ee7dbac-97ca-45ae-9f32-49bc2c1be851",
-        "d374cabc-a24b-436d-9dca-894eaf67e16c",
-        "0333712a-2578-4f25-b98d-62bc6382f5c7",
-        "4cebc544-79bf-4be1-9632-aa9781d60781",
-        "446c863d-d888-40af-b050-ca3ebcab5c0e",
-        "c9434a83-bc5d-429f-af0f-bed44a654790",
-        "5abe40cb-6396-4de7-9911-d54989c8f896",
-        "f44efa12-fa08-4159-90f6-c7fa821c4998",
-        "9a4b2b95-bff2-4498-a316-16cbf94614d8",
-        "9e790e99-c2f6-41cf-ae46-dd2bd947e153",
-        "138fcde6-fa57-42a8-81e7-eeb84a92337c",
-        "0bb8b91f-da53-44bb-9a61-c983cebd6753",
-        "9d2fac04-444f-4f29-ba6e-bc9c7624cd1c",
-        "dafc8304-0485-4b9d-ae94-4c595c4ab4ae",
-        "dfd6d5f4-8f16-4b8d-9a44-560f0375babc",
-        "512ac344-2e8d-45f4-b10c-c43565ada16f",
-        "e7b332e2-f428-4db4-8488-6e25ae415d9c",
-        "deeb7c00-795c-48b9-9d93-6f860c06ab76",
-        "82391180-4f73-4940-a4d4-461f4170fe56",
-        "ae1d2ddc-ff6d-4f3f-97fb-9dc700d6a678",
-        "f280872a-bf25-4fa9-bf3d-0dc98f70869f",
-        "5e95a9d8-9862-488b-86c6-c7a651e6350d",
-        "419fb008-9fa2-48f1-ae91-8fdb3d7cbfca",
-        "730e3b4e-f934-4a80-ab02-93054dc4af89",
-        "96c2e249-fab1-4a20-a1ee-f9d5030ef46e",
-        "1b63c9a3-fb19-4d2d-b940-aa65c714632a",
-        "67ff2fed-f40b-48db-81ce-343bfa7cf34f",
-        "849c8802-589b-4404-a6a6-2eb173aaa1f3",
-        "b4a35f3c-8639-4b4b-898f-3f5176935a26",
-        "970353b7-b517-4b7f-8e68-6bc74fde0519",
-        "9d2cc63a-e8ad-4c57-be92-d9e9a602779f",
-        "8ebc5b72-a26e-40d2-b88f-930d35233d1f",
-        "7b1767a6-188b-45d6-b534-b34823438823",
-        "bfc4afbf-0a82-46be-9463-9d3bf2b0fa10",
-        "2aa3a95f-2057-4354-941d-3d3b0308cfe2",
-        "601cde78-e386-4394-bcde-d78104bfdb91",
-        "c21264ef-279f-445c-b354-d7805d4d865c",
-        "c551fe7e-d1eb-49a6-9f0d-0d6f98a6f769",
-        "fdf93357-19c9-490c-9555-e97f96a31d98",
-        "1fdd04b0-a32c-4172-8d5d-280ab13cae8e",
-        "1223c996-f22b-474f-bc43-44f2f122b2f2",
-        "1e001ff9-4a49-489f-b90d-72a09904bcfd",
-        "c7c0eb6c-cc73-4588-b550-0b48821aca4b",
-        "31049dd9-f339-4955-a311-df7f916b08be",
-        "147a0768-8c17-4299-a6d7-ec9a79d50bf5",
-        "64372114-466b-499f-b488-fe4f98427f33",
-        "747388da-fcf1-4afa-b64b-f9dee62b2eab",
-        "cb54eef1-fe60-44cf-b09c-61b4f118e890",
-        "b3e08428-36b8-4d98-bfb8-4b91ca8ef3ea",
-        "dee4bc48-a8df-44d4-b79d-13b4c66df141",
-        "611c3c92-5cff-4421-a307-82558c2d2ae7",
-        "473a6b2a-76c1-4098-90bc-b70b79812093",
-        "b5103ed5-d991-4019-8ac1-62badf246915",
-        "40b968b3-ff17-4b2e-b60d-3df3f5ee76cf",
-        "c44bcbc6-a86b-4f74-821d-7197d32f6100",
-        "e3ebadfa-6863-40c0-aa22-169e4ebd3179",
-        "e06cc2ad-2050-41ff-9df2-0cc18879963c",
-        "f99d005d-964a-4e23-8102-575b27c7cabf",
-        "9b4fbd93-2935-43fa-816a-7d3c195886cc",
-        "32c8ede1-6392-47e1-ae77-433d8c51eacb",
-        "6e88aa96-6844-443d-8f28-c29a3295950c",
-        "bd632d0d-69bc-4c79-b1e1-d63ed27aa42b",
-        "98179c94-8425-4493-a99d-e2505fc32afc",
-        "937d8594-4f97-4f22-8220-b2ec9fd494a2",
-        "28d7c503-bb76-481f-aae8-ec2c0e401718",
-        "c45be7d7-fc36-4032-9ead-c3f687031b43",
-        "72df4ca3-0ede-451c-8436-abcf41192927",
-        "4f6e24db-d63e-4232-af85-9500661baad1",
-        "308f7ad5-4e3e-40b3-89c9-46567deef9e9",
-        "d2088108-6294-4e62-a1ac-2a15fb45d18a",
-        "a4eaad1c-626e-4d83-ad45-d921f8d43678",
-        "fbec1a4e-5a0b-4970-9add-27937c748090",
-        "9897321f-9eb2-4aab-a917-62a7b13b09f1"
-}
-
-while wait() do
-	local job =jobs[math.random(1,#jobs)]
-	if job then
-		game:GetService("TeleportService"):TeleportToPlaceInstance(129954712878723,job,game.Players.LocalPlayer)
-	end
+for _, box in ipairs({ weightBox, ageBox, targetBox }) do
+	box.FocusLost:Connect(function(enter)
+		if enter then refresh() end
+	end)
 end
+calcBtn.MouseButton1Click:Connect(refresh)
+
+if petButtons[current.name] then
+	selectedBtn = petButtons[current.name]
+	selectedBtn.BackgroundColor3 = P.CARD2
+	petStrokes[current.name].Color = P.ACCENT
+	petStrokes[current.name].Thickness = 2
+end
+applyFilter()
+refresh()
+
+TweenService:Create(window, TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
+	Position = UDim2.new(0.5, 0, 0.5, 0),
+}):Play()
